@@ -21,7 +21,7 @@ def main():
     num_trials = 5
     
     lh = LemkeHowson()
-    pns = PorterNudelmanShoham()
+    pns = PorterNudelmanShoham(max_support_size=4)
     exact_algorithms = [lh, pns]
 
     # Three variants of each approximation algorithm at different iteration counts

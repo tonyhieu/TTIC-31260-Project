@@ -12,13 +12,24 @@ class PorterNudelmanShoham(AlgorithmBase):
        then x1+x2 (favouring small, balanced supports which are more likely to
        yield a NE in practice).
     2. After fixing S1, prunes col actions that are conditionally dominated given
-       S1, and skips S1 if any of its own actions become conditionally dominated.
+       S1 (fully vectorised with numpy broadcasting).
     3. For each candidate (S1, S2) solves the linear feasibility program to check
        for a NE with that support profile.
 
     Reference: Porter, Nudelman & Shoham, "Simple Search Methods for Finding a
     Nash Equilibrium", AAAI 2004.
+
+    Parameters
+    ----------
+    max_support_size : int or None
+        Maximum support size to search. If None, all support sizes up to the
+        number of actions are checked (exact but potentially very slow for large
+        games). Setting a small value (e.g. 4) keeps runtimes tractable when the
+        game is known to have a small-support NE.
     """
+
+    def __init__(self, max_support_size: int = None):
+        self.max_support_size = max_support_size
 
     @property
     def name(self) -> str:
@@ -26,10 +37,12 @@ class PorterNudelmanShoham(AlgorithmBase):
 
     def solve(self, A: np.ndarray, B: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         m, n = A.shape
+        max_s = self.max_support_size
 
-        # Iterate support-size pairs sorted by (|x1-x2|, x1+x2)
+        x1_range = range(1, (min(m, max_s) if max_s else m) + 1)
+        x2_range = range(1, (min(n, max_s) if max_s else n) + 1)
         size_pairs = sorted(
-            [(x1, x2) for x1 in range(1, m + 1) for x2 in range(1, n + 1)],
+            [(x1, x2) for x1 in x1_range for x2 in x2_range],
             key=lambda p: (abs(p[0] - p[1]), p[0] + p[1]),
         )
 
@@ -37,26 +50,59 @@ class PorterNudelmanShoham(AlgorithmBase):
             for S1 in combinations(range(m), x1):
                 S1 = list(S1)
 
-                # Prune col actions conditionally dominated given S1
-                A2_prime = [
-                    j for j in range(n)
-                    if not self._col_dominated(B, j, S1)
-                ]
+                # ----------------------------------------------------------
+                # Vectorised: find col actions NOT dominated given S1.
+                # B_S1[k, j] = payoff to col player from col j when row k ∈ S1.
+                # dom_col[j', j] = True iff col j' strictly dominates col j
+                #   over every row in S1, i.e. B_S1[:, j'] > B_S1[:, j] ∀k.
+                # ----------------------------------------------------------
+                B_S1 = B[S1, :]                               # (x1, n)
+                dom_col = np.all(
+                    B_S1[:, :, np.newaxis] > B_S1[:, np.newaxis, :],
+                    axis=0,
+                )                                             # (n, n)
+                np.fill_diagonal(dom_col, False)
+                A2_prime = np.where(~np.any(dom_col, axis=0))[0]  # col indices
 
-                # Skip S1 if any of its actions are dominated given A2_prime
-                if not A2_prime:
+                if len(A2_prime) == 0 or len(A2_prime) < x2:
                     continue
-                if any(self._row_dominated(A, i, A2_prime) for i in S1):
+
+                # ----------------------------------------------------------
+                # Vectorised: skip S1 if any of its actions are dominated
+                # over A2_prime by any row in the full action set.
+                # dom_row[i', idx] = True iff row i' strictly dominates
+                #   S1[idx] over every col in A2_prime.
+                # ----------------------------------------------------------
+                A_S1_A2p = A[np.ix_(S1, A2_prime)]           # (x1, |A2p|)
+                A_all_A2p = A[:, A2_prime]                    # (m,  |A2p|)
+                dom_row = np.all(
+                    A_all_A2p[:, np.newaxis, :] > A_S1_A2p[np.newaxis, :, :],
+                    axis=2,
+                )                                             # (m, x1)
+                for idx, i in enumerate(S1):
+                    dom_row[i, idx] = False
+                if np.any(dom_row):
                     continue
 
-                if len(A2_prime) < x2:
-                    continue
+                # ----------------------------------------------------------
+                # Inner loop over S2 subsets of A2_prime.
+                # Iterate over *local indices* into A2_prime so that per-S2
+                # matrix slices reuse the precomputed A_all_A2p / A_S1_A2p.
+                # ----------------------------------------------------------
+                for S2_local in combinations(range(len(A2_prime)), x2):
+                    S2_local = list(S2_local)
+                    S2 = A2_prime[S2_local].tolist()          # global col indices
 
-                for S2 in combinations(A2_prime, x2):
-                    S2 = list(S2)
-
-                    # Skip if any S1 action dominated given S2
-                    if any(self._row_dominated(A, i, S2) for i in S1):
+                    # Vectorised dominance check of S1 actions over S2
+                    A_S1_S2 = A_S1_A2p[:, S2_local]          # (x1, x2)
+                    A_all_S2 = A_all_A2p[:, S2_local]         # (m,  x2)
+                    dom_s2 = np.all(
+                        A_all_S2[:, np.newaxis, :] > A_S1_S2[np.newaxis, :, :],
+                        axis=2,
+                    )                                         # (m, x1)
+                    for idx, i in enumerate(S1):
+                        dom_s2[i, idx] = False
+                    if np.any(dom_s2):
                         continue
 
                     result = self._check_support(A, B, S1, S2, m, n)
@@ -66,32 +112,12 @@ class PorterNudelmanShoham(AlgorithmBase):
         return np.ones(m) / m, np.ones(n) / n
 
     # ------------------------------------------------------------------
-    # Conditional dominance helpers
-    # ------------------------------------------------------------------
-
-    def _row_dominated(self, A: np.ndarray, i: int, S2: list) -> bool:
-        """Return True if row action i is strictly dominated given col support S2."""
-        payoffs_i = A[i, S2]
-        for i2 in range(A.shape[0]):
-            if i2 != i and np.all(A[i2, S2] > payoffs_i):
-                return True
-        return False
-
-    def _col_dominated(self, B: np.ndarray, j: int, S1: list) -> bool:
-        """Return True if col action j is strictly dominated given row support S1."""
-        payoffs_j = B[S1, j]
-        for j2 in range(B.shape[1]):
-            if j2 != j and np.all(B[S1, j2] > payoffs_j):
-                return True
-        return False
-
-    # ------------------------------------------------------------------
-    # Feasibility program: check whether (S1, S2) admits a NE
+    # Feasibility program: check whether (I, J) admits a NE
     # ------------------------------------------------------------------
 
     def _check_support(
         self, A: np.ndarray, B: np.ndarray,
-        I: list, J: list, m: int, n: int
+        I: list, J: list, m: int, n: int,
     ):
         """
         Solve the linear feasibility program for support (I, J).
@@ -101,30 +127,30 @@ class PorterNudelmanShoham(AlgorithmBase):
         A_IJ = A[np.ix_(I, J)]
         B_IJ = B[np.ix_(I, J)]
 
-        # --- Find y_J: row player indifferent over I ---
+        # Find y_J: row player indifferent over I  (A_IJ @ y_J = v * 1_r)
         if r == 1:
-            y_J = np.ones(c) / c
+            y_J = np.ones(c) / c          # any y works when |I|=1
         else:
-            diff = A_IJ[1:] - A_IJ[0:1]          # (r-1) x c
-            M = np.vstack([diff, np.ones((1, c))])  # r x c
+            diff = A_IJ[1:] - A_IJ[0:1]                    # (r-1, c)
+            M = np.vstack([diff, np.ones((1, c))])           # (r, c)
             b = np.zeros(r); b[-1] = 1.0
             y_J = self._solve_system(M, b)
             if y_J is None:
                 return None
 
-        # --- Find x_I: col player indifferent over J ---
+        # Find x_I: col player indifferent over J  (B_IJ.T @ x_I = u * 1_c)
         if c == 1:
-            x_I = np.ones(r) / r
+            x_I = np.ones(r) / r          # any x works when |J|=1
         else:
-            BT = B_IJ.T                               # c x r
-            diff2 = BT[1:] - BT[0:1]                 # (c-1) x r
-            M2 = np.vstack([diff2, np.ones((1, r))])  # c x r
+            BT = B_IJ.T                                      # (c, r)
+            diff2 = BT[1:] - BT[0:1]                        # (c-1, r)
+            M2 = np.vstack([diff2, np.ones((1, r))])         # (c, r)
             b2 = np.zeros(c); b2[-1] = 1.0
             x_I = self._solve_system(M2, b2)
             if x_I is None:
                 return None
 
-        # Non-negativity
+        # Non-negativity and normalisation
         if np.any(y_J < -1e-10) or np.any(x_I < -1e-10):
             return None
         y_J = np.maximum(y_J, 0)
@@ -163,3 +189,4 @@ class PorterNudelmanShoham(AlgorithmBase):
         if np.linalg.norm(M @ z - b) > 1e-8:
             return None
         return z
+
