@@ -1,112 +1,121 @@
 import numpy as np
-from itertools import combinations
 from .algorithm_base import AlgorithmBase
 
 class LemkeHowson(AlgorithmBase):
     """
-    Nash equilibrium finder using support enumeration.
-    Finds exact Nash equilibria by checking all possible supports.
-    Named LemkeHowson for consistency with the project structure,
-    but uses support enumeration which is equivalent for small games.
+    Lemke-Howson algorithm for finding a Nash equilibrium in a bimatrix game.
+    Uses complementary pivoting on the linear complementarity problem (LCP)
+    formulation of the Nash equilibrium conditions.
     """
-    
+
     @property
     def name(self):
         return "Lemke-Howson"
-    
+
     def solve(self, A: np.ndarray, B: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         m, n = A.shape
-        
-        for r in range(1, m+1):
-            for c in range(1, n+1):
-                for I in combinations(range(m), r):
-                    for J in combinations(range(n), c):
-                        result = self._check_support(A, B, list(I), list(J), m, n)
-                        if result is not None:
-                            return result
-        
-        # Last resort: uniform
-        return np.ones(m)/m, np.ones(n)/n
-    
-    def _check_support(self, A, B, I, J, m, n):
-        """Check if (I, J) is a valid support for a Nash equilibrium."""
-        r, c = len(I), len(J)
-        
-        A_IJ = A[np.ix_(I, J)]
-        B_IJ = B[np.ix_(I, J)]
-        
-        # Solve for y on support J making row player indifferent over I
-        # A_IJ @ y_J = v * ones, sum(y_J) = 1
-        if r == 1:
-            y_J = np.ones(c) / c
-        else:
-            # (A_IJ[1:] - A_IJ[0:1]) y_J = 0, ones @ y_J = 1
-            diff_rows = A_IJ[1:] - A_IJ[0:1]  # (r-1) x c
-            M = np.vstack([diff_rows, np.ones((1, c))])  # r x c
-            b = np.zeros(r)
-            b[-1] = 1.0
-            if M.shape[0] == M.shape[1]:
-                try:
-                    y_J = np.linalg.solve(M, b)
-                except np.linalg.LinAlgError:
-                    return None
-            else:
-                y_J, res, rank, _ = np.linalg.lstsq(M, b, rcond=None)
-                if rank < min(M.shape):
-                    return None
-                # Verify solution actually satisfies the system
-                if np.linalg.norm(M @ y_J - b) > 1e-8:
-                    return None
-        
-        # Solve for x on support I making col player indifferent over J
-        # B_IJ.T @ x_I = u * ones, sum(x_I) = 1
-        if c == 1:
-            x_I = np.ones(r) / r
-        else:
-            # (B_IJ.T[1:] - B_IJ.T[0:1]) x_I = 0, ones @ x_I = 1
-            BT = B_IJ.T  # c x r
-            diff_cols = BT[1:] - BT[0:1]  # (c-1) x r
-            M2 = np.vstack([diff_cols, np.ones((1, r))])  # c x r
-            b2 = np.zeros(c)
-            b2[-1] = 1.0
-            if M2.shape[0] == M2.shape[1]:
-                try:
-                    x_I = np.linalg.solve(M2, b2)
-                except np.linalg.LinAlgError:
-                    return None
-            else:
-                x_I, res, rank, _ = np.linalg.lstsq(M2, b2, rcond=None)
-                if rank < min(M2.shape):
-                    return None
-                if np.linalg.norm(M2 @ x_I - b2) > 1e-8:
-                    return None
-        
-        # Check non-negativity
-        if np.any(y_J < -1e-10) or np.any(x_I < -1e-10):
-            return None
-        y_J = np.maximum(y_J, 0)
-        x_I = np.maximum(x_I, 0)
-        if abs(y_J.sum()) < 1e-10 or abs(x_I.sum()) < 1e-10:
-            return None
-        y_J /= y_J.sum()
-        x_I /= x_I.sum()
-        
-        # Build full strategies
-        y = np.zeros(n)
-        y[J] = y_J
+
+        # Shift payoffs to be strictly positive (required for LH)
+        shift = max(-A.min(), -B.min(), 0) + 1
+        A_pos = A + shift
+        B_pos = B + shift
+
+        # Try each starting label; return first valid NE found
+        for k in range(m + n):
+            result = self._lh_pivot(A_pos, B_pos, k)
+            if result is not None:
+                x, y = result
+                sx, sy = x.sum(), y.sum()
+                if sx > 1e-10 and sy > 1e-10:
+                    return x / sx, y / sy
+
+        return np.ones(m) / m, np.ones(n) / n
+
+    def _lh_pivot(self, A: np.ndarray, B: np.ndarray, init_k: int):
+        """
+        Run one Lemke-Howson path starting from label init_k.
+
+        Variable encoding (indices 0..2N-1, N = m+n):
+          0..m-1      : x  (row player probabilities)
+          m..N-1      : y  (col player probabilities)
+          N..N+m-1    : s  (row slack: s = 1 - A*y)
+          N+m..2N-1   : t  (col slack: t = 1 - B^T*x)
+        Complementary pairs: (k, k+N) for k in 0..N-1.
+
+        LCP constraints:
+          A*y + s = 1_m   =>  s_i = 1 - sum_j A[i,j]*y_j
+          B^T*x + t = 1_n =>  t_j = 1 - sum_i B[i,j]*x_i
+        Initial basis: s (rows 0..m-1), t (rows m..N-1).
+        """
+        m, n = A.shape
+        N = m + n
+
+        # T[i,j] = coefficient of j-th non-basic variable in equation for i-th basic var
+        # (equation form: basic_var = rhs[i] - T[i,:] @ non_basic)
+        T = np.zeros((N, N))
+        T[:m, m:] = A    # s_i depends on y: s_i = 1 - A[i,:] @ y
+        T[m:, :m] = B.T  # t_j depends on x: t_j = 1 - B.T[j,:] @ x
+
+        rhs = np.ones(N)
+
+        # basis[i] = global variable index (0..2N-1) of i-th basic variable
+        basis = list(range(N, 2 * N))  # initially: s_0,...,s_{m-1}, t_0,...,t_{n-1}
+
+        entering = init_k  # first non-basic variable to enter (column in T)
+
+        for _ in range(20 * N * N + 200):
+            # ---- Ratio test ----
+            col = entering
+            min_ratio = np.inf
+            leaving_row = -1
+            for i in range(N):
+                if T[i, col] > 1e-9:
+                    ratio = rhs[i] / T[i, col]
+                    if ratio < min_ratio - 1e-10:
+                        min_ratio = ratio
+                        leaving_row = i
+                    elif abs(ratio - min_ratio) < 1e-10:
+                        # Bland's rule to avoid cycling
+                        if basis[i] < basis[leaving_row]:
+                            leaving_row = i
+
+            if leaving_row < 0:
+                return None  # unbounded (shouldn't happen for A, B > 0)
+
+            leaving_var = basis[leaving_row]
+
+            # ---- Simplex pivot ----
+            piv = T[leaving_row, col]
+            T[leaving_row, :] /= piv
+            rhs[leaving_row] /= piv
+            for i in range(N):
+                if i != leaving_row:
+                    f = T[i, col]
+                    if abs(f) > 1e-15:
+                        T[i, :] -= f * T[leaving_row, :]
+                        rhs[i] -= f * rhs[leaving_row]
+
+            basis[leaving_row] = entering
+
+            # Next variable to enter = complement of the variable that just left
+            next_entering = leaving_var + N if leaving_var < N else leaving_var - N
+
+            # Termination: next_entering is already basic => found a NE
+            if next_entering in basis:
+                break
+
+            entering = next_entering
+
+        # Extract x and y from basic variables
         x = np.zeros(m)
-        x[I] = x_I
-        
-        # Verify best response conditions
-        row_payoffs = A @ y
-        col_payoffs = B.T @ x
-        v_row = row_payoffs[list(I)].mean()
-        v_col = col_payoffs[list(J)].mean()
-        
-        # All strategies outside support must yield <= v
-        if np.any(row_payoffs > v_row + 1e-8):
+        y = np.zeros(n)
+        for i in range(N):
+            v = basis[i]
+            if 0 <= v < m:
+                x[v] = max(rhs[i], 0.0)
+            elif m <= v < N:
+                y[v - m] = max(rhs[i], 0.0)
+
+        if x.sum() < 1e-10 or y.sum() < 1e-10:
             return None
-        if np.any(col_payoffs > v_col + 1e-8):
-            return None
-        
         return x, y

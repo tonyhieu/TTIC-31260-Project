@@ -1,5 +1,8 @@
 __pycache__
-pytest.ini
 .pytest_cache
 .img
 venv
+
+# Prompts and Outputs
+*INSTRUCTIONS.md
+*REPORT*.md
