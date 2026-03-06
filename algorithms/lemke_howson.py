@@ -35,37 +35,41 @@ class LemkeHowson(AlgorithmBase):
         """
         Run one Lemke-Howson path starting from label init_k.
 
-        Variable encoding (indices 0..2N-1, N = m+n):
-          0..m-1      : x  (row player probabilities)
-          m..N-1      : y  (col player probabilities)
+        Variable encoding (global indices 0..2N-1, N = m+n):
+          0..m-1      : x  (row player, primal)
+          m..N-1      : y  (col player, primal)
           N..N+m-1    : s  (row slack: s = 1 - A*y)
           N+m..2N-1   : t  (col slack: t = 1 - B^T*x)
         Complementary pairs: (k, k+N) for k in 0..N-1.
 
-        LCP constraints:
-          A*y + s = 1_m   =>  s_i = 1 - sum_j A[i,j]*y_j
-          B^T*x + t = 1_n =>  t_j = 1 - sum_i B[i,j]*x_i
-        Initial basis: s (rows 0..m-1), t (rows m..N-1).
+        The tableau has N rows and N columns.  Columns are indexed by a
+        dictionary nonbasis_col: {variable → column_index} that is updated
+        as variables swap between basic and non-basic status.
         """
         m, n = A.shape
         N = m + n
 
-        # T[i,j] = coefficient of j-th non-basic variable in equation for i-th basic var
-        # (equation form: basic_var = rhs[i] - T[i,:] @ non_basic)
+        # Initial tableau: T[i,j] = coefficient of non-basic variable (column j)
+        # in the equation for basic variable i.
+        # Initially non-basic = primals (0..N-1), basic = slacks (N..2N-1).
+        # s_i = 1 - sum_j A[i,j]*y_j   =>  row i (i<m), cols m..N-1
+        # t_j = 1 - sum_i B[i,j]*x_i   =>  row m+j,  cols 0..m-1
         T = np.zeros((N, N))
-        T[:m, m:] = A    # s_i depends on y: s_i = 1 - A[i,:] @ y
-        T[m:, :m] = B.T  # t_j depends on x: t_j = 1 - B.T[j,:] @ x
-
+        T[:m, m:] = A
+        T[m:, :m] = B.T
         rhs = np.ones(N)
 
-        # basis[i] = global variable index (0..2N-1) of i-th basic variable
-        basis = list(range(N, 2 * N))  # initially: s_0,...,s_{m-1}, t_0,...,t_{n-1}
+        # basis[i]  = global variable index occupying row i
+        basis = list(range(N, 2 * N))
+        # nonbasis_col: variable -> column index in T  (initially primals)
+        nonbasis_col = {v: v for v in range(N)}
 
-        entering = init_k  # first non-basic variable to enter (column in T)
+        entering = init_k
 
         for _ in range(20 * N * N + 200):
-            # ---- Ratio test ----
-            col = entering
+            col = nonbasis_col[entering]
+
+            # ---- Ratio test (Bland's rule for tie-breaking) ----
             min_ratio = np.inf
             leaving_row = -1
             for i in range(N):
@@ -75,7 +79,6 @@ class LemkeHowson(AlgorithmBase):
                         min_ratio = ratio
                         leaving_row = i
                     elif abs(ratio - min_ratio) < 1e-10:
-                        # Bland's rule to avoid cycling
                         if basis[i] < basis[leaving_row]:
                             leaving_row = i
 
@@ -95,12 +98,16 @@ class LemkeHowson(AlgorithmBase):
                         T[i, :] -= f * T[leaving_row, :]
                         rhs[i] -= f * rhs[leaving_row]
 
+            # ---- Update tracking structures ----
+            # Column `col` now represents `leaving_var` as a non-basic variable
             basis[leaving_row] = entering
+            nonbasis_col[leaving_var] = col
+            del nonbasis_col[entering]
 
             # Next variable to enter = complement of the variable that just left
             next_entering = leaving_var + N if leaving_var < N else leaving_var - N
 
-            # Termination: next_entering is already basic => found a NE
+            # Termination: next_entering is already basic
             if next_entering in basis:
                 break
 

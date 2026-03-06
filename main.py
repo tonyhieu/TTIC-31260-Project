@@ -9,7 +9,9 @@ from tqdm import tqdm
 from algorithms.lemke_howson import LemkeHowson
 from algorithms.mwu import MWU
 from algorithms.ftpl import FTPL
-from metrics.game_generator import generate_random_game, generate_game_sizes
+from algorithms.pns import PorterNudelmanShoham
+from algorithms.rmw import RMW
+from metrics.game_generator import generate_zero_sum_game, generate_game_sizes
 from metrics.metrics_gathering import measure_runtime, compute_exploitability, compute_payoff_difference, run_convergence_experiment
 
 def main():
@@ -19,9 +21,23 @@ def main():
     num_trials = 5
     
     lh = LemkeHowson()
-    mwu = MWU(num_iterations=1000)
-    ftpl = FTPL(num_iterations=1000)
-    algorithms = [lh, mwu, ftpl]
+    pns = PorterNudelmanShoham()
+    exact_algorithms = [lh, pns]
+
+    # Three variants of each approximation algorithm at different iteration counts
+    approx_algorithms = [
+        MWU(num_iterations=100),
+        MWU(num_iterations=1000),
+        MWU(num_iterations=10000),
+        FTPL(num_iterations=100),
+        FTPL(num_iterations=1000),
+        FTPL(num_iterations=10000),
+        RMW(num_iterations=100),
+        RMW(num_iterations=1000),
+        RMW(num_iterations=10000),
+    ]
+
+    algorithms = exact_algorithms + approx_algorithms
     
     # --- Runtime experiment ---
     runtimes = {alg.name: [] for alg in algorithms}
@@ -33,7 +49,7 @@ def main():
         for size in sizes:
             size_runtimes = {alg.name: [] for alg in algorithms}
             for trial in range(num_trials):
-                A, B = generate_random_game(size, size, seed=trial * 100 + size)
+                A, B = generate_zero_sum_game(size, size, seed=trial * 100 + size)
                 for alg in algorithms:
                     _, elapsed = measure_runtime(alg, A, B)
                     size_runtimes[alg.name].append(elapsed)
@@ -57,7 +73,6 @@ def main():
     print("Saved img/runtime_comparison.png")
     
     # --- Exploitability / Payoff difference experiments ---
-    approx_algorithms = [mwu, ftpl]
     exploitabilities = {alg.name: [] for alg in approx_algorithms}
     row_diffs = {alg.name: [] for alg in approx_algorithms}
     col_diffs = {alg.name: [] for alg in approx_algorithms}
@@ -70,7 +85,7 @@ def main():
             size_rdiff = {alg.name: [] for alg in approx_algorithms}
             size_cdiff = {alg.name: [] for alg in approx_algorithms}
             for trial in range(num_trials):
-                A, B = generate_random_game(size, size, seed=trial * 100 + size)
+                A, B = generate_zero_sum_game(size, size, seed=trial * 100 + size)
                 x_ne, y_ne = lh.solve(A, B)
                 pbar.update(1)
                 for alg in approx_algorithms:
@@ -121,13 +136,15 @@ def main():
     
     # --- Convergence experiment ---
     print("\nRunning convergence experiment...")
-    A_fixed, B_fixed = generate_random_game(4, 4, seed=999)
+    A_fixed, B_fixed = generate_zero_sum_game(4, 4, seed=999)
     checkpoints = [10, 50, 100, 200, 500, 1000, 2000, 5000]
+    # Use one representative per algorithm type for the convergence plot
+    convergence_algs = [MWU(num_iterations=1000), FTPL(num_iterations=1000), RMW(num_iterations=1000)]
     
     fig, ax = plt.subplots(figsize=(8, 5))
-    for alg in approx_algorithms:
+    for alg in convergence_algs:
         expl_vals = run_convergence_experiment(alg, A_fixed, B_fixed, checkpoints)
-        ax.plot(checkpoints, expl_vals, marker='o', label=alg.name)
+        ax.plot(checkpoints, expl_vals, marker='o', label=alg.__class__.__name__)
     ax.set_xlabel('Number of Iterations')
     ax.set_ylabel('Exploitability')
     ax.set_title('Convergence Rate: Exploitability vs. Iterations (4x4 game)')

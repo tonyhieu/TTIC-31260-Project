@@ -8,7 +8,7 @@ class FTPL(AlgorithmBase):
     
     @property
     def name(self):
-        return "FTPL"
+        return f"FTPL({self.num_iterations})"
     
     def solve(self, A: np.ndarray, B: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         m, n = A.shape

@@ -19,7 +19,7 @@ class RMW(AlgorithmBase):
 
     @property
     def name(self) -> str:
-        return "RMW"
+        return f"RMW({self.num_iterations})"
 
     def solve(self, A: np.ndarray, B: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         m, n = A.shape
