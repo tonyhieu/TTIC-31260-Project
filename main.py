@@ -12,7 +12,7 @@ from algorithms.ftpl import FTPL
 from algorithms.pns import PorterNudelmanShoham
 from algorithms.rmw import RMW
 from metrics.game_generator import generate_zero_sum_game, generate_game_sizes
-from metrics.metrics_gathering import measure_runtime, compute_exploitability, compute_payoff_difference, run_convergence_experiment
+from metrics.metrics_gathering import measure_runtime, compute_exploitability, compute_payoff_difference, run_convergence_experiment, compute_regret
 
 def main():
     os.makedirs('img', exist_ok=True)
@@ -75,11 +75,12 @@ def main():
     plt.close()
     print("Saved img/runtime_comparison.png")
     
-    # --- Exploitability / Payoff difference experiments ---
+    # --- Exploitability / Payoff difference / Regret experiments ---
     exploitabilities = {alg.name: [] for alg in approx_algorithms}
     row_diffs = {alg.name: [] for alg in approx_algorithms}
     col_diffs = {alg.name: [] for alg in approx_algorithms}
-    
+    regrets = {alg.name: [] for alg in approx_algorithms}
+
     print("\nRunning quality experiments...")
     total_tasks2 = len(sizes) * num_trials * (len(approx_algorithms) + 1)
     with tqdm(total=total_tasks2, desc="Quality experiments") as pbar:
@@ -87,6 +88,7 @@ def main():
             size_expl = {alg.name: [] for alg in approx_algorithms}
             size_rdiff = {alg.name: [] for alg in approx_algorithms}
             size_cdiff = {alg.name: [] for alg in approx_algorithms}
+            size_regret = {alg.name: [] for alg in approx_algorithms}
             for trial in range(num_trials):
                 A, B = generate_zero_sum_game(size, size, seed=trial * 100 + size)
                 x_ne, y_ne = lh.solve(A, B)
@@ -95,14 +97,17 @@ def main():
                     x_approx, y_approx = alg.solve(A, B)
                     exp = compute_exploitability(A, B, x_approx, y_approx)
                     rd, cd = compute_payoff_difference(A, B, x_approx, y_approx, x_ne, y_ne)
+                    r_row, r_col = compute_regret(alg, A, B)
                     size_expl[alg.name].append(exp)
                     size_rdiff[alg.name].append(rd)
                     size_cdiff[alg.name].append(cd)
+                    size_regret[alg.name].append(r_row + r_col)
                     pbar.update(1)
             for alg in approx_algorithms:
                 exploitabilities[alg.name].append(np.mean(size_expl[alg.name]))
                 row_diffs[alg.name].append(np.mean(size_rdiff[alg.name]))
                 col_diffs[alg.name].append(np.mean(size_cdiff[alg.name]))
+                regrets[alg.name].append(np.mean(size_regret[alg.name]))
     
     # Plot exploitability
     fig, ax = plt.subplots(figsize=(8, 5))
@@ -136,6 +141,21 @@ def main():
     plt.savefig('img/payoff_difference_comparison.png', dpi=150)
     plt.close()
     print("Saved img/payoff_difference_comparison.png")
+
+    # Plot regret
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for alg in approx_algorithms:
+        ax.plot(sizes, regrets[alg.name], marker='o', label=alg.name)
+    ax.set_xlabel('Game Size (n x n)')
+    ax.set_ylabel('Total Regret (row + col)')
+    ax.set_title('Total External Regret vs. Game Size')
+    ax.set_xticks(sizes)
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig('img/regret_comparison.png', dpi=150)
+    plt.close()
+    print("Saved img/regret_comparison.png")
     
     # --- Convergence experiment ---
     print("\nRunning convergence experiment...")
@@ -196,6 +216,12 @@ def main():
     summary_lines.append(f"{'Iterations':<12}" + "".join(f"{name:<20}" for name in alg_names) + "\n")
     for j, cp in enumerate(checkpoints):
         row = f"{cp:<12}" + "".join(f"{convergence_data[name][j]:<20.6f}" for name in alg_names)
+        summary_lines.append(row + "\n")
+
+    summary_lines.append("\n## Total Regret (row + col, averaged over trials)\n")
+    summary_lines.append(f"{'Size':<8}" + "".join(f"{alg.name:<20}" for alg in approx_algorithms) + "\n")
+    for i, size in enumerate(sizes):
+        row = f"{size:<8}" + "".join(f"{regrets[alg.name][i]:<20.6f}" for alg in approx_algorithms)
         summary_lines.append(row + "\n")
 
     with open('img/summary.txt', 'w') as f:

@@ -1,6 +1,9 @@
 import time
 import numpy as np
 from typing import Callable
+from algorithms.mwu import MWU
+from algorithms.ftpl import FTPL
+from algorithms.rmw import RMW
 
 def measure_runtime(algorithm, A: np.ndarray, B: np.ndarray) -> tuple[tuple, float]:
     """Measure wall-clock runtime of an algorithm."""
@@ -48,3 +51,83 @@ def run_convergence_experiment(algorithm, A: np.ndarray, B: np.ndarray,
         exp = compute_exploitability(A, B, x, y)
         exploitabilities.append(exp)
     return exploitabilities
+
+def compute_regret(algorithm, A: np.ndarray, B: np.ndarray) -> tuple[float, float]:
+    """
+    Compute total external regret for both players over T rounds of the algorithm.
+
+    Unlike exploitability, which evaluates the time-averaged output strategies as a
+    static profile, regret measures the cumulative loss of the online learning process
+    versus the best *fixed* action in hindsight:
+
+        row regret = max_i Σ_t A[i,:]·y_t  −  Σ_t x_t·A·y_t
+        col regret = max_j Σ_t x_t·B[:,j]  −  Σ_t x_t·B·y_t
+
+    Supports MWU, FTPL, and RMW. Returns (row_regret, col_regret).
+    """
+    m, n = A.shape
+    T = algorithm.num_iterations
+    A_norm = A / (np.abs(A).max() + 1e-10)
+    B_norm = B / (np.abs(B).max() + 1e-10)
+
+    # Accumulated per-round strategies and payoffs
+    x_sum = np.zeros(m)   # Σ_t x_t  (needed for best col action in hindsight)
+    y_sum = np.zeros(n)   # Σ_t y_t  (needed for best row action in hindsight)
+    cum_row_payoff = 0.0  # Σ_t x_t · A · y_t
+    cum_col_payoff = 0.0  # Σ_t x_t · B · y_t
+
+    if isinstance(algorithm, MWU):
+        eta = algorithm.learning_rate if algorithm.learning_rate else 1.0 / np.sqrt(T)
+        x_w = np.ones(m)
+        y_w = np.ones(n)
+        for _ in range(T):
+            x = x_w / x_w.sum()
+            y = y_w / y_w.sum()
+            x_sum += x
+            y_sum += y
+            cum_row_payoff += x @ A @ y
+            cum_col_payoff += x @ B @ y
+            x_w *= np.exp(eta * (A_norm @ y))
+            y_w *= np.exp(eta * (B_norm.T @ x))
+
+    elif isinstance(algorithm, FTPL):
+        eta = algorithm.perturbation_scale if algorithm.perturbation_scale else np.sqrt(T)
+        row_cum = np.zeros(m)
+        col_cum = np.zeros(n)
+        for _ in range(T):
+            i = np.argmax(row_cum + np.random.exponential(eta, m))
+            j = np.argmax(col_cum + np.random.exponential(eta, n))
+            x_sum[i] += 1
+            y_sum[j] += 1
+            cum_row_payoff += A[i, j]
+            cum_col_payoff += B[i, j]
+            row_cum += A_norm[:, j]
+            col_cum += B_norm[i, :]
+
+    elif isinstance(algorithm, RMW):
+        eta = algorithm.learning_rate if algorithm.learning_rate else 1.0 / np.sqrt(T)
+        row_w = np.ones(m)
+        col_w = np.ones(n)
+        for _ in range(T):
+            row_probs = row_w / row_w.sum()
+            col_probs = col_w / col_w.sum()
+            i = np.random.choice(m, p=row_probs)
+            j = np.random.choice(n, p=col_probs)
+            x_sum[i] += 1
+            y_sum[j] += 1
+            cum_row_payoff += A[i, j]
+            cum_col_payoff += B[i, j]
+            row_w *= np.exp(eta * A_norm[:, j])
+            col_w *= np.exp(eta * B_norm[i, :])
+
+    else:
+        raise ValueError(f"compute_regret not supported for {type(algorithm).__name__}")
+
+    # max_i Σ_t A[i,:]·y_t = max_i A[i,:]·y_sum  (linear in y)
+    best_row = np.max(A @ y_sum)
+    # max_j Σ_t x_t·B[:,j] = max_j x_sum·B[:,j]  (linear in x)
+    best_col = np.max(B.T @ x_sum)
+
+    row_regret = best_row - cum_row_payoff
+    col_regret = best_col - cum_col_payoff
+    return row_regret, col_regret
