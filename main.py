@@ -17,12 +17,12 @@ from metrics.metrics_gathering import measure_runtime, compute_exploitability, c
 def main():
     os.makedirs('img', exist_ok=True)
     
-    sizes = generate_game_sizes(max_size=16, base=2)  # [2, 4, 8, 16]
-    num_trials = 5
+    sizes = generate_game_sizes(start=32, max_size=1024, base=2)  # [2, 4, 8, 16]
+    num_trials = 20
     
     lh = LemkeHowson()
     pns = PorterNudelmanShoham(max_support_size=4)
-    exact_algorithms = [lh, pns]
+    exact_algorithms = [lh]
 
     # Three variants of each approximation algorithm at different iteration counts
     approx_algorithms = [
@@ -59,8 +59,11 @@ def main():
     
     # Plot runtimes
     fig, ax = plt.subplots(figsize=(8, 5))
+    colors = list(plt.cm.tab20.colors)
+    ax.set_prop_cycle(color=colors[:len(algorithms)])
     for alg in algorithms:
         ax.plot(sizes, runtimes[alg.name], marker='o', label=alg.name)
+    ax.set_yscale('log')
     ax.set_xlabel('Game Size (n x n)')
     ax.set_ylabel('Average Runtime (seconds)')
     ax.set_title('Algorithm Runtime vs. Game Size')
@@ -141,9 +144,11 @@ def main():
     # Use one representative per algorithm type for the convergence plot
     convergence_algs = [MWU(num_iterations=1000), FTPL(num_iterations=1000), RMW(num_iterations=1000)]
     
+    convergence_data = {}
     fig, ax = plt.subplots(figsize=(8, 5))
     for alg in convergence_algs:
         expl_vals = run_convergence_experiment(alg, A_fixed, B_fixed, checkpoints)
+        convergence_data[alg.__class__.__name__] = expl_vals
         ax.plot(checkpoints, expl_vals, marker='o', label=alg.__class__.__name__)
     ax.set_xlabel('Number of Iterations')
     ax.set_ylabel('Exploitability')
@@ -174,6 +179,25 @@ def main():
         row = f"{size:<8}" + "".join(f"{exploitabilities[alg.name][i]:<20.6f}" for alg in approx_algorithms)
         summary_lines.append(row + "\n")
     
+    summary_lines.append("\n## Row Player Payoff Difference (averaged over trials)\n")
+    summary_lines.append(f"{'Size':<8}" + "".join(f"{alg.name:<20}" for alg in approx_algorithms) + "\n")
+    for i, size in enumerate(sizes):
+        row = f"{size:<8}" + "".join(f"{row_diffs[alg.name][i]:<20.6f}" for alg in approx_algorithms)
+        summary_lines.append(row + "\n")
+
+    summary_lines.append("\n## Column Player Payoff Difference (averaged over trials)\n")
+    summary_lines.append(f"{'Size':<8}" + "".join(f"{alg.name:<20}" for alg in approx_algorithms) + "\n")
+    for i, size in enumerate(sizes):
+        row = f"{size:<8}" + "".join(f"{col_diffs[alg.name][i]:<20.6f}" for alg in approx_algorithms)
+        summary_lines.append(row + "\n")
+
+    summary_lines.append("\n## Convergence: Exploitability vs. Iterations (4x4 game)\n")
+    alg_names = [alg.__class__.__name__ for alg in convergence_algs]
+    summary_lines.append(f"{'Iterations':<12}" + "".join(f"{name:<20}" for name in alg_names) + "\n")
+    for j, cp in enumerate(checkpoints):
+        row = f"{cp:<12}" + "".join(f"{convergence_data[name][j]:<20.6f}" for name in alg_names)
+        summary_lines.append(row + "\n")
+
     with open('img/summary.txt', 'w') as f:
         f.writelines(summary_lines)
     print("Saved img/summary.txt")
